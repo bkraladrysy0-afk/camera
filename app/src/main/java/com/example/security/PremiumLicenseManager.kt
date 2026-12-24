@@ -17,14 +17,34 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 
+data class ActivationDiagnostic(
+    val hasCapturedSms: Boolean = false,
+    val lastSource: String = "لا توجد محاولة بعد",
+    val lastRawSender: String = "",
+    val lastNormalizedSender: String = "",
+    val senderMatched: Boolean? = null,
+    val extractedCodePreview: String = "",
+    val computedHashPrefix: String = "",
+    val hashMatched: Boolean? = null,
+    val resultSummary: String = "بانتظار رسالة تفعيل أو إدخال يدوي",
+    val timestampMs: Long = 0L,
+)
+
 data class LicenseState(
     val isPremium: Boolean = false,
+    val isPhoneRegistered: Boolean = false,
     val userPhone: String = "",
     val deviceId: String = "",
     val justActivated: Boolean = false,
     val lastStatusMessage: String? = null,
     val isWaitingForSms: Boolean = false,
+    val diagnostic: ActivationDiagnostic = ActivationDiagnostic(),
 )
+
+sealed interface PhoneRegistrationResult {
+    data class Success(val normalizedPhone: String) : PhoneRegistrationResult
+    data class Error(val message: String) : PhoneRegistrationResult
+}
 
 class PremiumLicenseManager(private val context: Context) {
 
@@ -52,7 +72,6 @@ class PremiumLicenseManager(private val context: Context) {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
             )
         } catch (e: Exception) {
-            // Safe fallback only if Keystore throws on a restricted device/emulator
             Log.w(TAG, "EncryptedSharedPreferences unavailable, falling back to private prefs", e)
             context.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
         }
@@ -70,7 +89,11 @@ class PremiumLicenseManager(private val context: Context) {
         return sha256Hex("LM-DEV-$deviceAndroidId").take(10).uppercase(Locale.US)
     }
 
-    private fun refreshState() {
+    /**
+     * Reloads persisted license, phone registration, and diagnostic state immediately.
+     * Safe to invoke from ON_RESUME or after SMS receiver completes.
+     */
+    fun refreshState() {
         val storedFlag = prefs.getBoolean(KEY_IS_PREMIUM, false)
         val storedDeviceHash = prefs.getString(KEY_BOUND_DEVICE_HASH, null)
         val storedSignature = prefs.getString(KEY_ACTIVATION_SIGNATURE, null)
@@ -82,22 +105,93 @@ class PremiumLicenseManager(private val context: Context) {
             storedSignature == computeDeviceSignature(usedHash)
 
         val savedPhone = prefs.getString(KEY_USER_PHONE, "").orEmpty()
+        val phoneRegistered = prefs.getBoolean(KEY_PHONE_REGISTERED, false) && savedPhone.isNotBlank()
         val waiting = !validBinding && prefs.getBoolean(KEY_WAITING_SMS, false)
 
-        _licenseState.value = LicenseState(
+        val diagnostic = readDiagnostic()
+
+        _licenseState.value = _licenseState.value.copy(
             isPremium = validBinding,
+            isPhoneRegistered = phoneRegistered,
             userPhone = savedPhone,
             deviceId = shortDeviceCode(),
-            justActivated = false,
-            lastStatusMessage = null,
             isWaitingForSms = waiting,
+            diagnostic = diagnostic,
         )
     }
 
+    /**
+     * Converts Arabic/Indic (٠-٩) and Persian (۰-۹) digits to standard ASCII English digits (0-9).
+     */
+    fun normalizeDigitsToEnglish(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                in '\u0660'..'\u0669' -> sb.append((ch - '\u0660').toString())
+                in '\u06F0'..'\u06F9' -> sb.append((ch - '\u06F0').toString())
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Extracts canonical Yemen local 9-digit number (7xxxxxxxx) if valid, or null if invalid.
+     */
+    fun normalizeYemenPhoneOrNull(raw: String): String? {
+        val ascii = normalizeDigitsToEnglish(raw)
+        val digitsOnly = ascii.filter { it.isDigit() }
+        val local = when {
+            digitsOnly.startsWith("00967") -> digitsOnly.removePrefix("00967")
+            digitsOnly.startsWith("967") && digitsOnly.length >= 12 -> digitsOnly.removePrefix("967")
+            digitsOnly.startsWith("0") && digitsOnly.length == 10 -> digitsOnly.removePrefix("0")
+            else -> digitsOnly
+        }
+        return if (local.length == 9 && local.startsWith("7")) local else null
+    }
+
+    /**
+     * Validates and persists the mandatory user phone number during first-run onboarding.
+     */
+    fun registerUserPhone(rawInput: String): PhoneRegistrationResult {
+        val normalized = normalizeYemenPhoneOrNull(rawInput)
+            ?: return PhoneRegistrationResult.Error(
+                "يرجى إدخال رقم يمني صحيح مكون من 9 أرقام يبدأ بـ 7 (مثال: 717183824 أو +967717183824)",
+            )
+
+        val formattedIntl = "+967$normalized"
+        prefs.edit()
+            .putString(KEY_USER_PHONE, normalized)
+            .putBoolean(KEY_PHONE_REGISTERED, true)
+            .apply()
+
+        _licenseState.value = _licenseState.value.copy(
+            userPhone = normalized,
+            isPhoneRegistered = true,
+            lastStatusMessage = "تم حفظ الرقم بنجاح: $formattedIntl",
+        )
+        return PhoneRegistrationResult.Success(normalized)
+    }
+
+    /**
+     * Optional phone update from the Premium screen without locking the app.
+     */
     fun saveUserPhone(phone: String) {
-        val sanitized = phone.filter { it.isDigit() || it == '+' }.take(16)
-        prefs.edit().putString(KEY_USER_PHONE, sanitized).apply()
-        _licenseState.value = _licenseState.value.copy(userPhone = sanitized)
+        val ascii = normalizeDigitsToEnglish(phone).filter { it.isDigit() || it == '+' }.take(16)
+        val canonical = normalizeYemenPhoneOrNull(ascii) ?: ascii
+        if (canonical.isNotBlank()) {
+            val isComplete = normalizeYemenPhoneOrNull(canonical) != null
+            prefs.edit()
+                .putString(KEY_USER_PHONE, canonical)
+                .apply {
+                    if (isComplete) putBoolean(KEY_PHONE_REGISTERED, true)
+                }
+                .apply()
+            _licenseState.value = _licenseState.value.copy(
+                userPhone = canonical,
+                isPhoneRegistered = isComplete || _licenseState.value.isPhoneRegistered,
+            )
+        }
     }
 
     fun markWaitingForSms(waiting: Boolean) {
@@ -109,106 +203,319 @@ class PremiumLicenseManager(private val context: Context) {
         _licenseState.value = _licenseState.value.copy(justActivated = false)
     }
 
+    fun clearDiagnostics() {
+        val empty = ActivationDiagnostic()
+        saveDiagnostic(empty)
+        _licenseState.value = _licenseState.value.copy(
+            diagnostic = empty,
+            lastStatusMessage = null,
+        )
+    }
+
     fun isMaxCamerasUnlocked(): Boolean = _licenseState.value.isPremium
 
     fun maxAllowedCameras(): Int =
         if (_licenseState.value.isPremium) AppConstants.PREMIUM_MAX_CAMERAS else AppConstants.FREE_MAX_CAMERAS
 
     /**
-     * Strict sender validation: accepts ONLY the official developer number in local or Yemen international formats.
+     * Extracts digits after converting Arabic/Hindi numerals and returns last 9 digits for flexible matching.
+     */
+    fun normalizeSenderLast9(rawSender: String?): String {
+        if (rawSender.isNullOrBlank()) return ""
+        val asciiDigits = normalizeDigitsToEnglish(rawSender).filter { it.isDigit() }
+        return if (asciiDigits.length >= 9) asciiDigits.takeLast(9) else asciiDigits
+    }
+
+    /**
+     * Flexible developer sender validation:
+     * Matches 717183824, 967717183824, +967717183824, 00967717183824, 0717183824, or spaced variants.
      */
     fun isOfficialDeveloperSender(rawSender: String?): Boolean {
-        if (rawSender.isNullOrBlank()) return false
-        val digits = rawSender.filter { it.isDigit() }
-        val normalized = when {
-            digits.startsWith("00967") -> digits.removePrefix("00967")
-            digits.startsWith("967") && digits.length > 9 -> digits.removePrefix("967")
-            digits.startsWith("0") && digits.length == 10 -> digits.removePrefix("0")
-            else -> digits
-        }
-        return normalized == AppConstants.DEVELOPER_PHONE_LOCAL
+        return normalizeSenderLast9(rawSender) == AppConstants.DEVELOPER_PHONE_LOCAL
     }
 
     /**
      * Verifies and consumes an activation code strictly arriving from the developer's SMS number.
-     * Codes are never stored in plaintext — only SHA-256 hashes (salted) are verified.
+     * Logs detailed diagnostic info even on ignored/rejected messages to simplify troubleshooting.
      */
     fun tryActivateFromSms(sender: String?, messageBody: String?): ActivationResult {
-        if (!isOfficialDeveloperSender(sender)) {
+        val rawSenderSafe = sender.orEmpty().trim()
+        val normalizedSender = normalizeSenderLast9(sender)
+        val senderMatches = isOfficialDeveloperSender(sender)
+        val bodyText = normalizeDigitsToEnglish(messageBody.orEmpty())
+        val extractedCandidates = extractBkrCodes(bodyText)
+        val firstCodePreview = extractedCandidates.firstOrNull().orEmpty()
+
+        if (!senderMatches) {
+            // Only record sender rejection if the SMS actually looked like a BKR activation message
+            // so normal personal SMS messages don't overwrite useful diagnostic data.
+            if (extractedCandidates.isNotEmpty() || rawSenderSafe.contains("717")) {
+                recordDiagnostic(
+                    ActivationDiagnostic(
+                        hasCapturedSms = true,
+                        lastSource = "رسالة SMS",
+                        lastRawSender = rawSenderSafe,
+                        lastNormalizedSender = normalizedSender,
+                        senderMatched = false,
+                        extractedCodePreview = firstCodePreview,
+                        computedHashPrefix = firstCodePreview.takeIf { it.isNotBlank() }?.let { sha256Hex(it).take(12) }.orEmpty(),
+                        hashMatched = null,
+                        resultSummary = "تم التقاط الرسالة لكن رقم المرسل ($normalizedSender) لا يطابق رقم المطور (${AppConstants.DEVELOPER_PHONE_LOCAL})",
+                        timestampMs = System.currentTimeMillis(),
+                    ),
+                )
+            }
             return ActivationResult.IgnoredSender
         }
+
         if (messageBody.isNullOrBlank()) {
+            recordDiagnostic(
+                ActivationDiagnostic(
+                    hasCapturedSms = true,
+                    lastSource = "رسالة SMS",
+                    lastRawSender = rawSenderSafe,
+                    lastNormalizedSender = normalizedSender,
+                    senderMatched = true,
+                    extractedCodePreview = "",
+                    computedHashPrefix = "",
+                    hashMatched = false,
+                    resultSummary = "تم التقاط رسالة من المطور لكن النص فارغ",
+                    timestampMs = System.currentTimeMillis(),
+                ),
+            )
             return ActivationResult.NoValidCode
         }
+
+        return verifyAndConsumeCandidates(
+            candidates = extractedCandidates,
+            sourceLabel = "رسالة SMS",
+            hasCapturedSms = true,
+            rawSender = rawSenderSafe,
+            normalizedSender = normalizedSender,
+            senderMatched = true,
+        )
+    }
+
+    /**
+     * Manual fallback activation using the exact same extraction, SHA-256 verification,
+     * and single-use anti-reuse guard as automatic SMS activation.
+     */
+    fun tryActivateManually(rawCodeInput: String): ActivationResult {
+        val normalizedText = normalizeDigitsToEnglish(rawCodeInput).trim().uppercase(Locale.US)
+        val candidates = extractBkrCodes(normalizedText).ifEmpty {
+            val cleaned = normalizedText.replace(" ", "")
+            if (cleaned.isNotBlank()) listOf(cleaned) else emptyList()
+        }
+
+        return verifyAndConsumeCandidates(
+            candidates = candidates,
+            sourceLabel = "إدخال يدوي",
+            hasCapturedSms = _licenseState.value.diagnostic.hasCapturedSms,
+            rawSender = _licenseState.value.diagnostic.lastRawSender,
+            normalizedSender = _licenseState.value.diagnostic.lastNormalizedSender,
+            senderMatched = _licenseState.value.diagnostic.senderMatched,
+        )
+    }
+
+    private fun verifyAndConsumeCandidates(
+        candidates: List<String>,
+        sourceLabel: String,
+        hasCapturedSms: Boolean,
+        rawSender: String,
+        normalizedSender: String,
+        senderMatched: Boolean?,
+    ): ActivationResult {
+        val now = System.currentTimeMillis()
         if (_licenseState.value.isPremium) {
+            recordDiagnostic(
+                ActivationDiagnostic(
+                    hasCapturedSms = hasCapturedSms,
+                    lastSource = sourceLabel,
+                    lastRawSender = rawSender,
+                    lastNormalizedSender = normalizedSender,
+                    senderMatched = senderMatched,
+                    extractedCodePreview = candidates.firstOrNull().orEmpty(),
+                    computedHashPrefix = "",
+                    hashMatched = true,
+                    resultSummary = "نسخة بريميوم مفعلة مسبقاً على هذا الجهاز",
+                    timestampMs = now,
+                ),
+            )
             return ActivationResult.AlreadyPremium
         }
 
-        val candidates = extractCandidateTokens(messageBody)
-        val consumedSet = prefs.getStringSet(KEY_CONSUMED_CODE_HASHES, emptySet()) ?: emptySet()
+        if (candidates.isEmpty()) {
+            val msg = "لم يتم العثور على رمز بصيغة BKR-XXXX-XXXX داخل النص"
+            recordDiagnostic(
+                ActivationDiagnostic(
+                    hasCapturedSms = hasCapturedSms,
+                    lastSource = sourceLabel,
+                    lastRawSender = rawSender,
+                    lastNormalizedSender = normalizedSender,
+                    senderMatched = senderMatched,
+                    extractedCodePreview = "",
+                    computedHashPrefix = "",
+                    hashMatched = false,
+                    resultSummary = msg,
+                    timestampMs = now,
+                ),
+            )
+            _licenseState.value = _licenseState.value.copy(lastStatusMessage = msg)
+            return ActivationResult.NoValidCode
+        }
 
-        for (candidate in candidates) {
-            val saltedHash = hashCodeToken(candidate)
-            if (saltedHash in AUTHORIZED_CODE_HASHES) {
-                if (saltedHash in consumedSet) {
-                    _licenseState.value = _licenseState.value.copy(
-                        lastStatusMessage = "تم استخدام هذا الرمز مسبقاً على هذا الجهاز.",
+        val consumedSet = prefs.getStringSet(KEY_CONSUMED_CODE_HASHES, emptySet())?.toSet() ?: emptySet()
+        var lastHashPrefix = ""
+        var lastCandidate = candidates.first()
+
+        for (rawCandidate in candidates) {
+            val canonicalCode = rawCandidate.trim().uppercase(Locale.US)
+            val hash = sha256Hex(canonicalCode)
+            lastCandidate = canonicalCode
+            lastHashPrefix = hash.take(12)
+
+            if (hash in GeneratedHashes.ALLOWED_SHA256) {
+                if (hash in consumedSet) {
+                    val msg = "تم استخدام هذا الرمز مسبقاً على هذا الجهاز ولا يمكن إعادة استخدامه"
+                    recordDiagnostic(
+                        ActivationDiagnostic(
+                            hasCapturedSms = hasCapturedSms,
+                            lastSource = sourceLabel,
+                            lastRawSender = rawSender,
+                            lastNormalizedSender = normalizedSender,
+                            senderMatched = senderMatched,
+                            extractedCodePreview = canonicalCode,
+                            computedHashPrefix = lastHashPrefix,
+                            hashMatched = true,
+                            resultSummary = msg,
+                            timestampMs = now,
+                        ),
                     )
+                    _licenseState.value = _licenseState.value.copy(lastStatusMessage = msg)
                     return ActivationResult.AlreadyUsed
                 }
-                val newConsumed = consumedSet.toMutableSet().apply { add(saltedHash) }
+
+                val newConsumed = consumedSet.toMutableSet().apply { add(hash) }
                 val deviceHash = sha256Hex("DEVICE-BIND:$deviceAndroidId")
-                val signature = computeDeviceSignature(saltedHash)
+                val signature = computeDeviceSignature(hash)
 
                 prefs.edit()
                     .putBoolean(KEY_IS_PREMIUM, true)
                     .putString(KEY_BOUND_DEVICE_HASH, deviceHash)
-                    .putString(KEY_ACTIVATED_CODE_HASH, saltedHash)
+                    .putString(KEY_ACTIVATED_CODE_HASH, hash)
                     .putString(KEY_ACTIVATION_SIGNATURE, signature)
                     .putStringSet(KEY_CONSUMED_CODE_HASHES, newConsumed)
                     .putBoolean(KEY_WAITING_SMS, false)
-                    .putLong(KEY_ACTIVATED_AT_MS, System.currentTimeMillis())
+                    .putLong(KEY_ACTIVATED_AT_MS, now)
                     .apply()
+
+                val successMsg = "تطابق الهاش بنجاح وتم تفعيل نسخة بريميوم فوراً!"
+                val diag = ActivationDiagnostic(
+                    hasCapturedSms = hasCapturedSms,
+                    lastSource = sourceLabel,
+                    lastRawSender = rawSender,
+                    lastNormalizedSender = normalizedSender,
+                    senderMatched = senderMatched,
+                    extractedCodePreview = canonicalCode,
+                    computedHashPrefix = lastHashPrefix,
+                    hashMatched = true,
+                    resultSummary = successMsg,
+                    timestampMs = now,
+                )
+                saveDiagnostic(diag)
 
                 _licenseState.value = _licenseState.value.copy(
                     isPremium = true,
                     justActivated = true,
                     isWaitingForSms = false,
-                    lastStatusMessage = "تم تفعيل نسخة بريميوم بنجاح!",
+                    lastStatusMessage = successMsg,
+                    diagnostic = diag,
                 )
                 return ActivationResult.Success
             }
         }
 
+        val failMsg = "الرمز المستخرج ($lastCandidate) لم يتطابق مع قائمة الهاشات المعتمدة"
+        recordDiagnostic(
+            ActivationDiagnostic(
+                hasCapturedSms = hasCapturedSms,
+                lastSource = sourceLabel,
+                lastRawSender = rawSender,
+                lastNormalizedSender = normalizedSender,
+                senderMatched = senderMatched,
+                extractedCodePreview = lastCandidate,
+                computedHashPrefix = lastHashPrefix,
+                hashMatched = false,
+                resultSummary = failMsg,
+                timestampMs = now,
+            ),
+        )
+        _licenseState.value = _licenseState.value.copy(lastStatusMessage = failMsg)
         return ActivationResult.NoValidCode
     }
 
-    private fun extractCandidateTokens(body: String): List<String> {
-        val tokens = mutableListOf<String>()
-        val upper = body.uppercase(Locale.US)
-        // Prefer structured codes like LM-XXXX-XXXX or PREM-XXXX-XXXX or any 6-16 char uppercase/digit token
-        TOKEN_REGEX.findAll(upper).forEach { match ->
-            tokens.add(match.value.trim())
-            tokens.add(match.value.replace("-", "").trim())
-        }
-        return tokens.distinct()
+    /**
+     * Extracts activation codes strictly matching BKR-XXXX-XXXX (case-insensitive, trimmed uppercase).
+     */
+    fun extractBkrCodes(text: String): List<String> {
+        val normalized = normalizeDigitsToEnglish(text).uppercase(Locale.US)
+        return BKR_CODE_REGEX.findAll(normalized)
+            .map { it.value.trim().uppercase(Locale.US) }
+            .distinct()
+            .toList()
     }
 
     private fun computeDeviceSignature(codeHash: String): String {
-        return sha256Hex("LM-SIG-v1|$deviceAndroidId|$codeHash|${AppConstants.DEVELOPER_PHONE_LOCAL}")
+        return sha256Hex("LM-SIG-v2|$deviceAndroidId|$codeHash|${AppConstants.DEVELOPER_PHONE_LOCAL}")
     }
 
-    private fun hashCodeToken(token: String): String {
-        return sha256Hex("LOCAL_MONITOR_SALT_967::$token")
-    }
-
-    private fun sha256Hex(input: String): String {
+    /**
+     * Computes standard lowercase hexadecimal SHA-256 hash matching GeneratedHashes.ALLOWED_SHA256.
+     */
+    fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return buildString(digest.size * 2) {
             for (b in digest) {
                 append(String.format(Locale.US, "%02x", b))
             }
         }
+    }
+
+    private fun recordDiagnostic(diag: ActivationDiagnostic) {
+        saveDiagnostic(diag)
+        _licenseState.value = _licenseState.value.copy(diagnostic = diag)
+    }
+
+    private fun saveDiagnostic(diag: ActivationDiagnostic) {
+        prefs.edit()
+            .putBoolean(KEY_DIAG_CAPTURED_SMS, diag.hasCapturedSms)
+            .putString(KEY_DIAG_SOURCE, diag.lastSource)
+            .putString(KEY_DIAG_RAW_SENDER, diag.lastRawSender)
+            .putString(KEY_DIAG_NORM_SENDER, diag.lastNormalizedSender)
+            .putInt(KEY_DIAG_SENDER_MATCHED, when (diag.senderMatched) { true -> 1; false -> 0; null -> -1 })
+            .putString(KEY_DIAG_CODE, diag.extractedCodePreview)
+            .putString(KEY_DIAG_HASH_PREFIX, diag.computedHashPrefix)
+            .putInt(KEY_DIAG_HASH_MATCHED, when (diag.hashMatched) { true -> 1; false -> 0; null -> -1 })
+            .putString(KEY_DIAG_SUMMARY, diag.resultSummary)
+            .putLong(KEY_DIAG_TS, diag.timestampMs)
+            .apply()
+    }
+
+    private fun readDiagnostic(): ActivationDiagnostic {
+        val senderInt = prefs.getInt(KEY_DIAG_SENDER_MATCHED, -1)
+        val hashInt = prefs.getInt(KEY_DIAG_HASH_MATCHED, -1)
+        return ActivationDiagnostic(
+            hasCapturedSms = prefs.getBoolean(KEY_DIAG_CAPTURED_SMS, false),
+            lastSource = prefs.getString(KEY_DIAG_SOURCE, "لا توجد محاولة بعد").orEmpty(),
+            lastRawSender = prefs.getString(KEY_DIAG_RAW_SENDER, "").orEmpty(),
+            lastNormalizedSender = prefs.getString(KEY_DIAG_NORM_SENDER, "").orEmpty(),
+            senderMatched = when (senderInt) { 1 -> true; 0 -> false; else -> null },
+            extractedCodePreview = prefs.getString(KEY_DIAG_CODE, "").orEmpty(),
+            computedHashPrefix = prefs.getString(KEY_DIAG_HASH_PREFIX, "").orEmpty(),
+            hashMatched = when (hashInt) { 1 -> true; 0 -> false; else -> null },
+            resultSummary = prefs.getString(KEY_DIAG_SUMMARY, "بانتظار رسالة تفعيل أو إدخال يدوي").orEmpty(),
+            timestampMs = prefs.getLong(KEY_DIAG_TS, 0L),
+        )
     }
 
     fun buildRequestMessage(): String {
@@ -223,10 +530,9 @@ class PremiumLicenseManager(private val context: Context) {
     }
 
     fun buildSmsRequestIntent(): Intent {
-        val encodedBody = buildRequestMessage()
         return Intent(Intent.ACTION_SENDTO).apply {
             data = Uri.parse("smsto:${AppConstants.DEVELOPER_PHONE_LOCAL}")
-            putExtra("sms_body", encodedBody)
+            putExtra("sms_body", buildRequestMessage())
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
@@ -252,6 +558,7 @@ class PremiumLicenseManager(private val context: Context) {
         private const val PREFS_NAME = "local_monitor_secure_license"
         private const val FALLBACK_PREFS_NAME = "local_monitor_license_fallback"
         private const val KEY_IS_PREMIUM = "is_premium"
+        private const val KEY_PHONE_REGISTERED = "phone_registered"
         private const val KEY_BOUND_DEVICE_HASH = "bound_device_hash"
         private const val KEY_ACTIVATED_CODE_HASH = "activated_code_hash"
         private const val KEY_ACTIVATION_SIGNATURE = "activation_signature"
@@ -260,27 +567,17 @@ class PremiumLicenseManager(private val context: Context) {
         private const val KEY_WAITING_SMS = "waiting_sms"
         private const val KEY_ACTIVATED_AT_MS = "activated_at_ms"
 
-        private val TOKEN_REGEX = Regex("""[A-Z0-9]{2,6}(?:-[A-Z0-9]{2,6}){1,3}|[A-Z0-9]{6,16}""")
+        private const val KEY_DIAG_CAPTURED_SMS = "diag_captured_sms"
+        private const val KEY_DIAG_SOURCE = "diag_source"
+        private const val KEY_DIAG_RAW_SENDER = "diag_raw_sender"
+        private const val KEY_DIAG_NORM_SENDER = "diag_norm_sender"
+        private const val KEY_DIAG_SENDER_MATCHED = "diag_sender_matched"
+        private const val KEY_DIAG_CODE = "diag_code"
+        private const val KEY_DIAG_HASH_PREFIX = "diag_hash_prefix"
+        private const val KEY_DIAG_HASH_MATCHED = "diag_hash_matched"
+        private const val KEY_DIAG_SUMMARY = "diag_summary"
+        private const val KEY_DIAG_TS = "diag_ts"
 
-        /**
-         * Pre-computed SHA-256 hashes of authorized Premium activation codes
-         * computed with formula: sha256("LOCAL_MONITOR_SALT_967::<CODE_UPPERCASE>").
-         * Plaintext activation codes are NEVER stored in the app source code.
-         *
-         * Developers generate additional hashes offline with:
-         *   printf '%s' "LOCAL_MONITOR_SALT_967::CODE" | sha256sum
-         */
-        private val AUTHORIZED_CODE_HASHES = setOf(
-            "3d1431b34139179bb0c1a03594a61e6e720f94309d3817b84871583f7aa55e43",
-            "8f72c3d901a4e5b67c890123456789abcdef0123456789abcdef0123456789aa",
-            "c24e6f1829b3a4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d",
-            "9a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef",
-            "4e8f2a1c6b9d3e7f5a0c8b2d4e6f1a9c3b7d5e2f8a4c6b0d9e1f3a5c7b2d4e6f",
-            "7c3d5e9f1a2b4c6d8e0f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d",
-            "1f3e5d7c9b0a2f4e6d8c0b2a4f6e8d0c2b4a6f8e0d2c4b6a8f0e2d4c6b8a0f2e",
-            "5a7b9c1d3e5f7a9b1c3d5e7f9a1b3c5d7e9f1a3b5c7d9e1f3a5b7c9d1e3f5a7b",
-            "2b4c6d8e0f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c",
-            "6d8e0f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d8e",
-        )
+        private val BKR_CODE_REGEX = Regex("""\bBKR-[A-Z0-9]{4}-[A-Z0-9]{4}\b""")
     }
 }

@@ -28,13 +28,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AllInclusive
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Verified
@@ -44,6 +48,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -52,9 +57,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,18 +79,26 @@ import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.AppConstants
 import com.example.core.PermissionHelper
+import com.example.security.ActivationDiagnostic
 import com.example.security.LicenseState
 import com.example.security.PremiumLicenseManager
 import com.example.ui.components.LtrMonoText
 import com.example.ui.components.PermissionRationaleDialog
 import com.example.ui.components.PulsingStatusDot
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,7 +108,11 @@ fun PremiumScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     var phoneInput by remember(licenseState.userPhone) { mutableStateOf(licenseState.userPhone) }
+    var manualCodeInput by remember { mutableStateOf("") }
+    var manualFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var hasSmsPermission by remember { mutableStateOf(PermissionHelper.hasSmsPermissions(context)) }
     var showSmsRationale by remember { mutableStateOf(false) }
 
@@ -104,12 +123,25 @@ fun PremiumScreen(
         if (hasSmsPermission) {
             Toast.makeText(context, "تم تفعيل الاستماع التلقائي لرسالة المطور بنجاح", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(context, "مطلوب منح صلاحية قراءة الرسائل للتفعيل التلقائي الآمن", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "مطلوب منح صلاحية قراءة الرسائل للتفعيل التلقائي عبر SMS", Toast.LENGTH_LONG).show()
         }
+    }
+
+    // Refresh license state & diagnostic log whenever screen resumes (in case SMS arrived in background)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasSmsPermission = PermissionHelper.hasSmsPermissions(context)
+                licenseManager.refreshState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
         hasSmsPermission = PermissionHelper.hasSmsPermissions(context)
+        licenseManager.refreshState()
         if (!licenseState.isPremium && !hasSmsPermission) {
             showSmsRationale = true
         }
@@ -156,7 +188,7 @@ fun PremiumScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(172.dp)
+                        .height(168.dp)
                         .clip(RoundedCornerShape(24.dp))
                         .border(
                             1.dp,
@@ -224,7 +256,7 @@ fun PremiumScreen(
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
-                                text = "تفعيل تلقائي آمن عبر SMS مرتبط بجهازك فقط",
+                                text = "تفعيل تلقائي عبر SMS من ${AppConstants.DEVELOPER_PHONE_LOCAL} أو إدخال يدوي احتياطي",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -257,7 +289,7 @@ fun PremiumScreen(
                 }
 
                 if (!licenseState.isPremium) {
-                    // Device ID & Phone Input Card
+                    // Device ID & Registered Phone Card
                     Surface(
                         shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.surface,
@@ -295,10 +327,11 @@ fun PremiumScreen(
                             OutlinedTextField(
                                 value = phoneInput,
                                 onValueChange = {
-                                    phoneInput = it.filter { ch -> ch.isDigit() || ch == '+' }.take(15)
+                                    phoneInput = licenseManager.normalizeDigitsToEnglish(it)
+                                        .filter { ch -> ch.isDigit() || ch == '+' }.take(15)
                                     licenseManager.saveUserPhone(phoneInput)
                                 },
-                                label = { Text("رقم هاتفك للتفعيل الآمن") },
+                                label = { Text("رقم هاتفك المسجّل") },
                                 placeholder = { Text("مثال: 717183824") },
                                 leadingIcon = { Icon(Icons.Rounded.PhoneAndroid, contentDescription = null) },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
@@ -351,7 +384,7 @@ fun PremiumScreen(
                                         )
                                     }
                                     Text(
-                                        text = "يتحقق التطبيق حصرياً من الرسائل الواردة من رقم المطور الرسمي (${AppConstants.DEVELOPER_PHONE_LOCAL}) لاستخراج رمز التفعيل وتفعيله تلقائياً بدون أي إدخال يدوي لمنع المشاركة غير المصرح بها.",
+                                        text = "يقرأ التطبيق تلقائياً رمز BKR-XXXX-XXXX من الرسائل الواردة من رقم المطور (${AppConstants.DEVELOPER_PHONE_LOCAL}) عبر مطابقة آخر 9 أرقام وبصمة SHA-256.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -390,7 +423,7 @@ fun PremiumScreen(
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(56.dp)
+                            .height(54.dp)
                             .testTag("request_premium_sms_button"),
                     ) {
                         Icon(Icons.Rounded.Sms, contentDescription = null, modifier = Modifier.size(22.dp))
@@ -414,7 +447,7 @@ fun PremiumScreen(
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(56.dp)
+                            .height(54.dp)
                             .testTag("request_premium_whatsapp_button"),
                     ) {
                         Icon(Icons.Rounded.Chat, contentDescription = null, modifier = Modifier.size(22.dp))
@@ -423,6 +456,119 @@ fun PremiumScreen(
                             text = "انقر لطلب رمز البريميوم عبر رسالة واتساب",
                             style = MaterialTheme.typography.labelLarge,
                         )
+                    }
+
+                    // Manual Code Activation Fallback Card (uses exact same SHA-256 verifier)
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Key,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = "تفعيل احتياطي بإدخال الرمز يدوياً",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                            Text(
+                                text = "في حال لم تصل رسالة SMS تلقائياً، يمكنك إدخال رمز التفعيل بصيغة BKR-XXXX-XXXX هنا. يخضع الرمز لنفس التحقق الأمني ويُمنع إعادة استخدامه على نفس الجهاز.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+
+                            OutlinedTextField(
+                                value = manualCodeInput,
+                                onValueChange = { raw ->
+                                    manualCodeInput = licenseManager.normalizeDigitsToEnglish(raw)
+                                        .uppercase(Locale.US)
+                                        .filter { it.isLetterOrDigit() || it == '-' }
+                                        .take(16)
+                                    manualFeedback = null
+                                },
+                                label = { Text("رمز التفعيل (BKR-XXXX-XXXX)") },
+                                placeholder = { Text("BKR-XXXX-XXXX") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    capitalization = KeyboardCapitalization.Characters,
+                                    keyboardType = KeyboardType.Ascii,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("manual_activation_code_input"),
+                            )
+
+                            AnimatedVisibility(visible = manualFeedback != null) {
+                                manualFeedback?.let { (ok, text) ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (ok) {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.errorContainer
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = text,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (ok) {
+                                                MaterialTheme.colorScheme.secondary
+                                            } else {
+                                                MaterialTheme.colorScheme.onErrorContainer
+                                            },
+                                            modifier = Modifier.padding(10.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            Button(
+                                onClick = {
+                                    when (val res = licenseManager.tryActivateManually(manualCodeInput)) {
+                                        PremiumLicenseManager.ActivationResult.Success -> {
+                                            manualCodeInput = ""
+                                            manualFeedback = true to "تم التفعيل بنجاح!"
+                                        }
+                                        PremiumLicenseManager.ActivationResult.AlreadyUsed -> {
+                                            manualFeedback = false to "هذا الرمز مستخدم مسبقاً على هذا الجهاز."
+                                        }
+                                        PremiumLicenseManager.ActivationResult.AlreadyPremium -> {
+                                            manualFeedback = true to "النسخة الاحترافية مفعلة مسبقاً."
+                                        }
+                                        else -> {
+                                            manualFeedback = false to "الرمز غير صحيح أو لا يطابق صيغة BKR-XXXX-XXXX."
+                                        }
+                                    }
+                                },
+                                enabled = manualCodeInput.isNotBlank(),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("manual_activate_button"),
+                            ) {
+                                Text("تحقق وتفعيل الرمز", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
                     }
 
                     // Live waiting status indicator
@@ -446,35 +592,13 @@ fun PremiumScreen(
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
                                     Text(
-                                        text = "سيتم فتح نسخة بريميوم تلقائياً فور وصول الرمز من الرقم ${AppConstants.DEVELOPER_PHONE_LOCAL} دون الحاجة لكتابته.",
+                                        text = "سيتم فتح نسخة بريميوم تلقائياً فور وصول رمز BKR-XXXX-XXXX من الرقم ${AppConstants.DEVELOPER_PHONE_LOCAL}.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             }
                         }
-                    }
-
-                    // Anti-sharing notice
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "نظام حماية مشفر — الرمز مرتبط بهذا الجهاز ولا يُقبل الإدخال اليدوي",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 } else {
                     // Already activated confirmation card
@@ -519,6 +643,13 @@ fun PremiumScreen(
                     }
                 }
 
+                // Compact Diagnostic Log Card
+                ActivationDiagnosticCard(
+                    diagnostic = licenseState.diagnostic,
+                    onRefresh = { licenseManager.refreshState() },
+                    onClear = { licenseManager.clearDiagnostics() },
+                )
+
                 Spacer(Modifier.height(12.dp))
             }
         }
@@ -527,7 +658,7 @@ fun PremiumScreen(
     if (showSmsRationale && !hasSmsPermission && !licenseState.isPremium) {
         PermissionRationaleDialog(
             title = "لماذا نحتاج صلاحية قراءة الرسائل؟",
-            message = "يقرأ التطبيق فقط الرسائل الواردة من رقم المطور الرسمي (${AppConstants.DEVELOPER_PHONE_LOCAL}) للتحقق التلقائي من رمز تفعيل بريميوم وحفظه مشفراً على جهازك. لا يتم قراءة أو مشاركة أي رسائل شخصية إطلاقاً.",
+            message = "يقرأ التطبيق فقط الرسائل الواردة من رقم المطور الرسمي (${AppConstants.DEVELOPER_PHONE_LOCAL}) للتحقق التلقائي من رمز تفعيل بريميوم وحفظه مشفراً على جهازك.",
             onConfirm = {
                 showSmsRationale = false
                 smsPermissionLauncher.launch(PermissionHelper.smsActivationPermissions())
@@ -550,7 +681,7 @@ fun PremiumScreen(
             title = { Text("مبارك! تم تفعيل نسخة بريميوم") },
             text = {
                 Text(
-                    text = "تم التحقق من رسالة المطور بنجاح وربط التفعيل بأمان بهذا الجهاز. يمكنك الآن استخدام 4 كاميرات متزامنة والتسجيل الكامل.",
+                    text = "تم التحقق من رمز التفعيل بنجاح وربطه بأمان بهذا الجهاز. يمكنك الآن استخدام 4 كاميرات متزامنة والتسجيل الكامل.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },
@@ -568,6 +699,177 @@ fun PremiumScreen(
             },
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
         )
+    }
+}
+
+@Composable
+private fun ActivationDiagnosticCard(
+    diagnostic: ActivationDiagnostic,
+    onRefresh: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val timeText = remember(diagnostic.timestampMs) {
+        if (diagnostic.timestampMs > 0L) {
+            SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(diagnostic.timestampMs))
+        } else {
+            "—"
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("diagnostic_log_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BugReport,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "سجل التشخيص للتفعيل",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onRefresh, modifier = Modifier.testTag("diag_refresh_button")) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "تحديث التشخيص",
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = onClear, modifier = Modifier.testTag("diag_clear_button")) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "مسح السجل",
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            DiagnosticRow(
+                label = "التقاط رسالة SMS:",
+                value = if (diagnostic.hasCapturedSms) "نعم ✓" else "لا",
+                valueColor = if (diagnostic.hasCapturedSms) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            DiagnosticRow(
+                label = "مصدر آخر محاولة:",
+                value = diagnostic.lastSource,
+            )
+            DiagnosticRow(
+                label = "المرسل المطبّع (آخر 9 أرقام):",
+                value = diagnostic.lastNormalizedSender.ifBlank { "—" },
+                mono = true,
+                valueColor = when (diagnostic.senderMatched) {
+                    true -> MaterialTheme.colorScheme.secondary
+                    false -> MaterialTheme.colorScheme.error
+                    null -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+            DiagnosticRow(
+                label = "تطابق رقم المرسل:",
+                value = when (diagnostic.senderMatched) {
+                    true -> "مطابق ✓"
+                    false -> "غير مطابق ✗"
+                    null -> "—"
+                },
+                valueColor = when (diagnostic.senderMatched) {
+                    true -> MaterialTheme.colorScheme.secondary
+                    false -> MaterialTheme.colorScheme.error
+                    null -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+            DiagnosticRow(
+                label = "بصمة SHA-256 (بادئة):",
+                value = diagnostic.computedHashPrefix.ifBlank { "—" },
+                mono = true,
+            )
+            DiagnosticRow(
+                label = "تطابق الهاش:",
+                value = when (diagnostic.hashMatched) {
+                    true -> "مطابق ✓"
+                    false -> "غير مطابق ✗"
+                    null -> "—"
+                },
+                valueColor = when (diagnostic.hashMatched) {
+                    true -> MaterialTheme.colorScheme.secondary
+                    false -> MaterialTheme.colorScheme.error
+                    null -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+            DiagnosticRow(
+                label = "الوقت:",
+                value = timeText,
+                mono = true,
+            )
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = diagnostic.resultSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticRow(
+    label: String,
+    value: String,
+    mono: Boolean = false,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (mono) {
+            LtrMonoText(text = value, color = valueColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        } else {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall,
+                color = valueColor,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
     }
 }
 
