@@ -1,0 +1,86 @@
+<resources>
+    <string name="app_name">نظام المراقبة المحلي</string>
+    <string name="developer_name">بكر الإدريسي</string>
+    <string name="developer_phone">717183824</string>
+    <string name="developer_whatsapp_number">967717183824</string>
+
+    <!-- Common -->
+    <string name="action_back">رجوع</string>
+    <string name="action_close">إغلاق</string>
+    <string name="action_cancel">إلغاء</string>
+    <string name="action_confirm">تأكيد</string>
+    <string name="action_retry">إعادة المحاولة</string>
+    <string name="action_settings">الإعدادات</string>
+    <string name="action_save">حفظ</string>
+    <string name="action_grant_permission">منح الصلاحية</string>
+
+    <!-- Home -->
+    <string name="home_subtitle">بث محلي آمن بدون إنترنت</string>
+    <string name="status_offline_ready">الشبكة المحلية جاهزة</string>
+    <string name="badge_premium_active">نسخة بريميوم مفعلة</string>
+    <string name="badge_upgrade_premium">فتح نسخة بريميوم</string>
+    <string name="mode_monitor_title">شاشة المراقبة</string>
+    <string name="mode_monitor_desc">إنشاء نقطة اتصال محلية واستقبال البث المباشر من حتى 4 كاميرات مع التسجيل واللقطات</string>
+    <string name="mode_monitor_badge">محطة الاستقبال</string>
+    <string name="mode_camera_title">كاميرا المراقبة</string>
+    <string name="mode_camera_desc">تحويل هذا الهاتف إلى كاميرا مراقبة تبث الفيديو والصوت وتكشف الحركة عبر الواي فاي المحلي</string>
+    <string name="mode_camera_badge">جهاز الإرسال</string>
+    <string name="about_developer_title">تطوير: بكر الإدريسي</string>
+    <string name="about_developer_btn">عن المطور والتواصل</string>
+
+    <!-- Monitor -->
+    <string name="monitor_title">شاشة المراقبة المحلية</string>
+    <string name="monitor_hotspot_card_title">معلومات الاتصال المحلي</string>
+    <string name="monitor_hotspot_active">نقطة الاتصال نشطة</string>
+    <string name="monitor_hotspot_fallback">يرجى تفعيل نقطة الاتصال أو الاتصال بنفس الواي فاي</string>
+    <string name="monitor_open_wifi_settings">إعدادات الواي فاي</string>
+    <string name="monitor_open_hotspot_settings">إعدادات نقطة الاتصال</string>
+    <string name="monitor_label_ssid">اسم الشبكة (SSID)</string>
+    <string name="monitor_label_password">كلمة المرور</string>
+    <string name="monitor_label_server">عنوان الخادم</string>
+    <string name="monitor_scan_hint">امسح رمز QR من هاتف الكاميرا للاتصال الفوري</string>
+    <string name="monitor_slot_empty">بانتظار اتصال الكاميرا</string>
+    <string name="monitor_slot_locked">مخصص لنسخة بريميوم</string>
+    <string name="monitor_slot_locked_cta">ترقية لفتح 4 كاميرات</string>
+    <string name="monitor_record_all">تسجيل الكل</string>
+    <string name="monitor_stop_record_all">إيقاف الكل</string>
+    <string name="monitor_snapshot_all">لقطة الشبكة</string>
+    <string name="monitor_motion_alert">تم رصد حركة!</string>
+    <string name="monitor_snapshot_saved">تم حفظ اللقطة في مجلد LocalMonitor</string>
+    <string name="monitor_recording_saved">تم حفظ التسجيل في مجلد LocalMonitor</string>
+    <string name="monitor_fullscreen_hint">استخدم إصبعيك للتكبير والتحريك</string>
+
+    <!-- Camera -->
+    <string name="camera_title">وضع كاميرا المراقبة</string>
+    <string name="camera_connect_title">الاتصال بشاشة المراقبة</string>
+    <string name="camera_scan_qr">مسح رمز QR</string>
+    <string name="camera_discover_nsd">بحث تلقائي (NSD)</string>
+    <string name="camera_manual_ip_label">عنوان الخادم (IP:Port)</string>
+    <string name="camera_connect_btn">بدء الاتصال والبث</string>
+    <string name="camera_disconnect_btn">إيقاف البث</string>
+    <string name="camera_slot_label">رقم القناة</string>
+    <string name="camera_name_label">اسم الكاميرا</string>
+    <string name="camera_switch_lens">تبديل العدسة</string>
+    <string name="camera_torch">الفلاش</string>
+    <string name="camera_audio">الصوت</string>
+    <string name="camera_motion">كشف الحركة</string>
+    <string name="camera_dim_mode">توفير البطارية</string>
+    <string name="camera_dim_hint">انقر مرتين لإعادة إضاءة الشاشة — البث مستمر</string>
+    <string name="camera_status_connected">متصل ويبث الآن</string>
+    <string name="camera_status_reconnecting">انقطع الاتصال — جاري إعادة المحاولة تلقائياً…</string>
+    <string name="camera_status_disconnected">غير متصل</string>
+
+    <!-- Premium -->
+    <string name="premium_title">الترقية إلى نسخة بريميوم</string>
+    <string name="premium_subtitle">افتح كامل قدرات مركز المراقبة الأمني المحلي</string>
+    <string name="premium_req_sms">انقر لطلب رمز البريميوم عبر رسالة نصية</string>
+    <string name="premium_req_whatsapp">انقر لطلب رمز البريميوم عبر رسالة واتساب</string>
+    <string name="premium_phone_title">رقم هاتفك للتفعيل الآمن</string>
+    <string name="premium_phone_hint">مثال: 717183824</string>
+    <string name="premium_sms_privacy_title">لماذا نحتاج صلاحية قراءة الرسائل؟</string>
+    <string name="premium_sms_privacy_body">يقرأ التطبيق فقط الرسائل الواردة من رقم المطور الرسمي (717183824) لاستخراج رمز التفعيل وتفعيل نسخة بريميوم تلقائياً على جهازك فقط. لا يتم قراءة أو إرسال أي رسائل شخصية إطلاقاً، ولا يُسمح بإدخال الرمز يدوياً أو مشاركته بين الأجهزة.</string>
+    <string name="premium_waiting_title">بانتظار رسالة التفعيل التلقائية…</string>
+    <string name="premium_waiting_body">بمجرد وصول رمز التفعيل برسالة نصية من المطور 717183824 سيتم فتح نسخة بريميوم تلقائياً دون الحاجة لكتابة أي رمز.</string>
+    <string name="premium_unlocked_title">مبارك! تم تفعيل نسخة بريميوم</string>
+    <string name="premium_unlocked_body">تم التحقق من رمز التفعيل وربطه بأمان بهذا الجهاز. يمكنك الآن تشغيل 4 كاميرات متزامنة وجميع المزايا الاحترافية.</string>
+</resources>

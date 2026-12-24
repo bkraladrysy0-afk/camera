@@ -1,0 +1,6 @@
+{
+  "name": "نظام المراقبة المحلي",
+  "description": "نظام مراقبة أمنية محلي بدون إنترنت يتيح بث حتى 4 كاميرات عبر الواي فاي أو نقطة الاتصال مع تسجيل الفيديو واكتشاف الحركة وتفعيل تلقائي للنسخة الاحترافية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
