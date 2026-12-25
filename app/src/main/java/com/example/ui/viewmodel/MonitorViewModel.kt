@@ -12,6 +12,8 @@ import android.os.VibratorManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.LocalMonitorApp
+import com.example.core.AppConstants
+import com.example.media.FrameQualityAnalyzer
 import com.example.media.Mp4FrameRecorder
 import com.example.network.CameraSlotState
 import com.example.network.ConnectionQrPayload
@@ -30,6 +32,15 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
+
+data class DetectionAlertBanner(
+    val slot: Int,
+    val cameraName: String,
+    val message: String,
+    val isPerson: Boolean,
+    val timestampMs: Long,
+)
 
 data class MonitorUiState(
     val isServerRunning: Boolean = false,
@@ -42,7 +53,15 @@ data class MonitorUiState(
     val unmutedSlots: Set<Int> = emptySet(),
     val fullscreenSlot: Int? = null,
     val lastMotionBanner: MotionEvent? = null,
+    val lastDetectionBanner: DetectionAlertBanner? = null,
     val showConnectionPanel: Boolean = true,
+    // Smart Alarm & Smart Limited Capture states
+    val smartAlarmEnabled: Boolean = true,
+    val isAlarmPlaying: Boolean = false,
+    val alarmAssetMissing: Boolean = false,
+    val smartCaptureEnabled: Boolean = true,
+    val smartCaptureTotalCount: Int = 0,
+    val lastSmartCaptureSummary: String? = null,
 )
 
 class MonitorViewModel(application: Application) : AndroidViewModel(application) {
@@ -53,6 +72,9 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     private val audioEngine = container.audioEngine
     private val mediaManager = container.mediaCaptureManager
     private val licenseManager = container.licenseManager
+    private val smartAlarmPlayer = container.smartAlarmPlayer
+    private val smartCaptureManager = container.smartCaptureManager
+    private val visionEngine = container.visionDetectorEngine
 
     val licenseState: StateFlow<LicenseState> = licenseManager.licenseState
 
@@ -66,7 +88,9 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     private val slotRecordJobs = mutableMapOf<Int, Job>()
     private var gridRecorder: Mp4FrameRecorder? = null
     private var gridRecordJob: Job? = null
+    private var visionAnalysisJob: Job? = null
     private var lastQrSignature: String = ""
+    private val lastAnalyzedFrameTs = mutableMapOf<Int, Long>()
 
     init {
         viewModelScope.launch {
@@ -101,6 +125,134 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+        viewModelScope.launch {
+            smartAlarmPlayer.isPlaying.collect { playing ->
+                _uiState.value = _uiState.value.copy(isAlarmPlaying = playing)
+            }
+        }
+        viewModelScope.launch {
+            smartAlarmPlayer.missingAssetWarning.collect { missing ->
+                _uiState.value = _uiState.value.copy(alarmAssetMissing = missing)
+            }
+        }
+        startVisionAnalysisLoop()
+    }
+
+    private fun startVisionAnalysisLoop() {
+        visionAnalysisJob?.cancel()
+        visionAnalysisJob = viewModelScope.launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(AppConstants.VISION_ANALYSIS_INTERVAL_MS)
+                val maxAllowed = licenseManager.maxAllowedCameras()
+                val activeSlots = _uiState.value.slots.filter {
+                    it.isConnected && it.slot <= maxAllowed && it.frame != null && !it.frame.isRecycled
+                }
+
+                for (slotState in activeSlots) {
+                    val lastTs = lastAnalyzedFrameTs[slotState.slot] ?: 0L
+                    if (slotState.lastFrameTimestampMs == lastTs) continue
+                    val sourceFrame = slotState.frame ?: continue
+                    val frameCopy = runCatching {
+                        sourceFrame.copy(Bitmap.Config.ARGB_8888, false)
+                    }.getOrNull() ?: continue
+                    lastAnalyzedFrameTs[slotState.slot] = slotState.lastFrameTimestampMs
+
+                    try {
+                        val detection = visionEngine.analyzeBitmap(frameCopy)
+                        val personDetected = detection.hasPerson || slotState.personDetected
+                        val objectDetected = detection.hasObject || slotState.objectDetected
+
+                        var clarityScore: Float? = null
+                        var captureIncrement = 0
+
+                        if (personDetected) {
+                            clarityScore = FrameQualityAnalyzer.computeClarityScore(
+                                bitmap = frameCopy,
+                                slot = slotState.slot,
+                                largestTargetRatio = detection.largestTargetRatio.coerceAtLeast(0.05f),
+                                faceAnglePenalty = detection.faceAnglePenalty,
+                            )
+
+                            if (_uiState.value.smartCaptureEnabled) {
+                                val record = smartCaptureManager.evaluateAndCapture(
+                                    slot = slotState.slot,
+                                    cameraName = slotState.cameraName,
+                                    bitmap = frameCopy,
+                                    clarityScore = clarityScore,
+                                    detectionType = "person",
+                                    flashUsed = slotState.flashUsed,
+                                )
+                                if (record != null) {
+                                    captureIncrement = 1
+                                    val summary = "قناة ${record.slot} • لقطة ${record.captureIndex}/${record.maxPerEvent} • وضوح ${String.format(Locale.US, "%.0f%%", record.clarityScore)}"
+                                    _uiState.value = _uiState.value.copy(
+                                        smartCaptureTotalCount = _uiState.value.smartCaptureTotalCount + 1,
+                                        lastSmartCaptureSummary = summary,
+                                    )
+                                    _toastMessage.tryEmit("التقاط ذكي ($summary)")
+                                }
+                            }
+                        }
+
+                        server.updateSlotDetectionMetadata(
+                            slot = slotState.slot,
+                            personDetected = detection.hasPerson,
+                            objectDetected = detection.hasObject,
+                            clarityScore = clarityScore,
+                            smartCaptureDelta = captureIncrement,
+                        )
+
+                        if (personDetected || objectDetected) {
+                            val now = System.currentTimeMillis()
+                            val alertLabel = if (personDetected) {
+                                "تم رصد شخص في ${slotState.cameraName} (قناة ${slotState.slot})"
+                            } else {
+                                "تم رصد جسم في ${slotState.cameraName} (قناة ${slotState.slot})"
+                            }
+                            val banner = DetectionAlertBanner(
+                                slot = slotState.slot,
+                                cameraName = slotState.cameraName,
+                                message = alertLabel,
+                                isPerson = personDetected,
+                                timestampMs = now,
+                            )
+                            _uiState.value = _uiState.value.copy(lastDetectionBanner = banner)
+                            if (_uiState.value.smartAlarmEnabled) {
+                                smartAlarmPlayer.triggerIfAllowed()
+                            }
+                            viewModelScope.launch {
+                                delay(AppConstants.DETECTION_BANNER_HOLD_MS)
+                                if (_uiState.value.lastDetectionBanner?.timestampMs == now) {
+                                    _uiState.value = _uiState.value.copy(lastDetectionBanner = null)
+                                }
+                            }
+                        }
+                    } finally {
+                        frameCopy.recycle()
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopAlarm() {
+        smartAlarmPlayer.stop()
+        _toastMessage.tryEmit("تم إيقاف صوت الإنذار")
+    }
+
+    fun toggleSmartAlarmEnabled() {
+        val next = !_uiState.value.smartAlarmEnabled
+        _uiState.value = _uiState.value.copy(smartAlarmEnabled = next)
+        if (!next) {
+            smartAlarmPlayer.stop()
+        }
+        _toastMessage.tryEmit(if (next) "تم تفعيل الإنذار الصوتي الذكي" else "تم كتم الإنذار الصوتي الذكي")
+    }
+
+    fun toggleSmartCaptureEnabled() {
+        val next = !_uiState.value.smartCaptureEnabled
+        _uiState.value = _uiState.value.copy(smartCaptureEnabled = next)
+        _toastMessage.tryEmit(if (next) "تم تفعيل الالتقاط الذكي (1-2 لقطة)" else "تم إيقاف الالتقاط الذكي")
     }
 
     fun startMonitorHub(hasHotspotPermission: Boolean) {
@@ -307,6 +459,9 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        visionAnalysisJob?.cancel()
+        smartAlarmPlayer.stop()
+        FrameQualityAnalyzer.clearAll()
         slotRecorders.keys.toList().forEach { stopSlotRecording(it) }
         if (gridRecorder != null) stopGridRecording()
         audioEngine.clearAllUnmuted()

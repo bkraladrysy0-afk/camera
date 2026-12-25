@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Mic
@@ -88,6 +89,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.core.AppConstants
 import com.example.core.PermissionHelper
 import com.example.ui.components.LtrMonoText
 import com.example.ui.components.PermissionRationaleDialog
@@ -96,6 +98,7 @@ import com.example.ui.viewmodel.CameraConnectionStatus
 import com.example.ui.viewmodel.CameraNodeViewModel
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -136,8 +139,41 @@ fun CameraNodeScreen(
     }
 
     LaunchedEffect(uiState.torchEnabled, boundCamera) {
-        runCatching {
-            boundCamera?.cameraControl?.enableTorch(uiState.torchEnabled)
+        if (!uiState.isSmartFlashCapturing) {
+            runCatching {
+                boundCamera?.cameraControl?.enableTorch(uiState.torchEnabled)
+            }
+        }
+    }
+
+    // Smart flash in darkness: enable torch briefly -> stabilize -> capture/send -> always turn OFF in finally
+    LaunchedEffect(boundCamera) {
+        viewModel.smartFlashPulse.collect { _ ->
+            val cam = boundCamera ?: return@collect
+            val liveState = viewModel.uiState.value
+            if (!cam.cameraInfo.hasFlashUnit() || liveState.useFrontCamera || liveState.torchEnabled) {
+                return@collect
+            }
+            viewModel.setSmartFlashActive(true)
+            try {
+                cam.cameraControl.enableTorch(true)
+                delay(AppConstants.SMART_FLASH_STABILIZATION_MS)
+                viewModel.markCaptureFlashFrameNow()
+                // Keep flash lit just long enough for the next frame analysis/capture
+                delay(240L)
+            } catch (_: Exception) {
+                // Safe swallow — torch is guaranteed off in finally below
+            } finally {
+                runCatching { cam.cameraControl.enableTorch(false) }
+                viewModel.setSmartFlashActive(false)
+            }
+        }
+    }
+
+    // Safety net: ensure torch never remains stuck ON when leaving Camera Node screen
+    DisposableEffect(boundCamera) {
+        onDispose {
+            runCatching { boundCamera?.cameraControl?.enableTorch(false) }
         }
     }
 
@@ -378,6 +414,74 @@ fun CameraNodeScreen(
                             active = uiState.dimModeEnabled,
                             activeColor = MaterialTheme.colorScheme.primary,
                             onClick = { viewModel.toggleDimMode(true) },
+                        )
+                    }
+                }
+
+                // Smart Darkness Flash Toggle & Luminance Readout
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (uiState.isSmartFlashCapturing) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when {
+                                    uiState.isSmartFlashCapturing -> "جارٍ التقاط لقطة بالفلاش الذكي…"
+                                    uiState.currentLuminance < AppConstants.DARKNESS_LUMINANCE_THRESHOLD -> "الإضاءة منخفضة (ظلام)"
+                                    else -> "مستوى الإضاءة: جيد"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (uiState.isSmartFlashCapturing || uiState.currentLuminance < AppConstants.DARKNESS_LUMINANCE_THRESHOLD) {
+                                    MaterialTheme.colorScheme.tertiary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
+                            Text(
+                                text = "إضاءة: ${uiState.currentLuminance.toInt()}/255 • يُطفأ الفلاش تلقائياً بعد اللقطة",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        FilterChip(
+                            selected = uiState.smartFlashEnabled,
+                            onClick = { viewModel.toggleSmartFlash() },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.FlashAuto,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (uiState.smartFlashEnabled) "فلاش ذكي" else "متوقف",
+                                    maxLines = 1,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.tertiary,
+                            ),
+                            modifier = Modifier.testTag("smart_flash_toggle_chip"),
                         )
                     }
                 }

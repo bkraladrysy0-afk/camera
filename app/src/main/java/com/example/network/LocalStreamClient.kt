@@ -34,6 +34,10 @@ class LocalStreamClient {
         jpegBytes: ByteArray,
         motionDetected: Boolean,
         audioEnabled: Boolean,
+        personDetected: Boolean = false,
+        objectDetected: Boolean = false,
+        luminance: Int = -1,
+        flashUsed: Boolean = false,
     ): SendResult {
         var conn: HttpURLConnection? = null
         return try {
@@ -51,6 +55,12 @@ class LocalStreamClient {
                 setRequestProperty("X-Cam-Name", encodedName)
                 setRequestProperty("X-Motion", if (motionDetected) "1" else "0")
                 setRequestProperty("X-Audio", if (audioEnabled) "1" else "0")
+                setRequestProperty("X-Person", if (personDetected) "1" else "0")
+                setRequestProperty("X-Object", if (objectDetected) "1" else "0")
+                if (luminance >= 0) {
+                    setRequestProperty("X-Luminance", luminance.coerceIn(0, 255).toString())
+                }
+                setRequestProperty("X-Flash", if (flashUsed) "1" else "0")
             }
             conn.outputStream.use { out ->
                 out.write(jpegBytes)

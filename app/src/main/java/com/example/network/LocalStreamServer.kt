@@ -43,6 +43,12 @@ data class CameraSlotState(
     val lastMotionTimestampMs: Long = 0L,
     val hasAudio: Boolean = false,
     val clientIp: String = "",
+    val personDetected: Boolean = false,
+    val objectDetected: Boolean = false,
+    val luminance: Int = -1,
+    val flashUsed: Boolean = false,
+    val lastClarityScore: Float = 0f,
+    val smartCaptureCount: Int = 0,
 )
 
 data class MotionEvent(
@@ -212,7 +218,22 @@ class LocalStreamServer(
                             }.getOrDefault(rawName).ifBlank { "كاميرا $slot" }.take(28)
                             val motionFlag = headers["x-motion"] == "1"
                             val audioFlag = headers["x-audio"] == "1"
-                            processIncomingFrame(slot, decodedName, body, motionFlag, audioFlag, clientIp)
+                            val personFlag = headers["x-person"] == "1"
+                            val objectFlag = headers["x-object"] == "1"
+                            val luminanceVal = headers["x-luminance"]?.toIntOrNull()?.coerceIn(0, 255) ?: -1
+                            val flashFlag = headers["x-flash"] == "1"
+                            processIncomingFrame(
+                                slot = slot,
+                                cameraName = decodedName,
+                                jpegBytes = body,
+                                motionFlag = motionFlag,
+                                hasAudio = audioFlag,
+                                clientIp = clientIp,
+                                personFlag = personFlag,
+                                objectFlag = objectFlag,
+                                luminance = luminanceVal,
+                                flashUsed = flashFlag,
+                            )
                         }
                         val keepAlive = connectionHeader == "keep-alive"
                         writeResponse(output, 200, "OK", "text/plain", "OK".toByteArray(), keepAlive)
@@ -260,6 +281,10 @@ class LocalStreamServer(
         motionFlag: Boolean,
         hasAudio: Boolean,
         clientIp: String,
+        personFlag: Boolean = false,
+        objectFlag: Boolean = false,
+        luminance: Int = -1,
+        flashUsed: Boolean = false,
     ) {
         val now = System.currentTimeMillis()
         val decoded = runCatching {
@@ -295,6 +320,12 @@ class LocalStreamServer(
             lastMotionTimestampMs = newMotionTs,
             hasAudio = hasAudio,
             clientIp = clientIp,
+            personDetected = personFlag || prev.personDetected,
+            objectDetected = objectFlag || prev.objectDetected,
+            luminance = if (luminance >= 0) luminance else prev.luminance,
+            flashUsed = flashUsed,
+            lastClarityScore = prev.lastClarityScore,
+            smartCaptureCount = prev.smartCaptureCount,
         )
         _slots.value = currentList
 
@@ -305,6 +336,27 @@ class LocalStreamServer(
                 _motionEvents.tryEmit(MotionEvent(slot, cameraName, now))
             }
         }
+    }
+
+    fun updateSlotDetectionMetadata(
+        slot: Int,
+        personDetected: Boolean,
+        objectDetected: Boolean,
+        clarityScore: Float? = null,
+        smartCaptureDelta: Int = 0,
+    ) {
+        val index = slot - 1
+        if (index !in 0..3) return
+        val list = _slots.value.toMutableList()
+        val prev = list[index]
+        if (!prev.isConnected) return
+        list[index] = prev.copy(
+            personDetected = personDetected,
+            objectDetected = objectDetected,
+            lastClarityScore = clarityScore ?: prev.lastClarityScore,
+            smartCaptureCount = prev.smartCaptureCount + smartCaptureDelta,
+        )
+        _slots.value = list
     }
 
     private fun pruneStaleStreams() {

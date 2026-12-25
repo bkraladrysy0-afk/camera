@@ -37,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -45,6 +46,8 @@ import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
@@ -58,6 +61,8 @@ import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -210,6 +215,100 @@ fun MonitorScreen(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // Active Alarm Stop Bar (instant stop control)
+            AnimatedVisibility(visible = uiState.isAlarmPlaying) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("alarm_active_banner"),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsActive,
+                                contentDescription = null,
+                                tint = Color.White,
+                            )
+                            Text(
+                                text = "الإنذار الصوتي قيد التشغيل!",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White,
+                            )
+                        }
+                        Button(
+                            onClick = { viewModel.stopAlarm() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White,
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("stop_alarm_button"),
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("إيقاف الإنذار", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // Person / Object Detection Live Banner
+            AnimatedVisibility(visible = uiState.lastDetectionBanner != null) {
+                uiState.lastDetectionBanner?.let { banner ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (banner.isPerson) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        },
+                        border = BorderStroke(
+                            1.5.dp,
+                            if (banner.isPerson) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("detection_alert_banner"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (banner.isPerson) Icons.Rounded.PersonSearch else Icons.Rounded.NotificationsActive,
+                                contentDescription = null,
+                                tint = if (banner.isPerson) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                            )
+                            Text(
+                                text = banner.message,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (banner.isPerson) {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
             // Motion Alert Live Banner
             AnimatedVisibility(visible = uiState.lastMotionBanner != null) {
                 uiState.lastMotionBanner?.let { event ->
@@ -296,6 +395,89 @@ fun MonitorScreen(
                         Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("لقطة الشبكة", maxLines = 1)
+                    }
+                }
+            }
+
+            // Smart Alarm & Smart Limited Capture Controls Strip
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = uiState.smartAlarmEnabled,
+                            onClick = { viewModel.toggleSmartAlarmEnabled() },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (uiState.smartAlarmEnabled) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (uiState.smartAlarmEnabled) "إنذار صوتي: مفعّل" else "إنذار صوتي: مكتوم",
+                                    maxLines = 1,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onErrorContainer,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("smart_alarm_toggle_chip"),
+                        )
+                        FilterChip(
+                            selected = uiState.smartCaptureEnabled,
+                            onClick = { viewModel.toggleSmartCaptureEnabled() },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = "التقاط ذكي (${uiState.smartCaptureTotalCount})",
+                                    maxLines = 1,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.secondary,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("smart_capture_toggle_chip"),
+                        )
+                    }
+                    if (uiState.lastSmartCaptureSummary != null) {
+                        Text(
+                            text = "آخر التقاط ذكي: ${uiState.lastSmartCaptureSummary}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    if (uiState.alarmAssetMissing && uiState.smartAlarmEnabled) {
+                        Text(
+                            text = "ملاحظة: أضف ملف res/raw/${AppConstants.ALARM_SOUND_RES_NAME}.mp3 لتفعيل صوت الإنذار المخصص.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
                     }
                 }
             }
@@ -774,15 +956,29 @@ private fun CameraGridTile(
                     }
 
                     if (slotState.isConnected) {
+                        val badgeText = when {
+                            slotState.personDetected -> "شخص!"
+                            slotState.objectDetected -> "جسم!"
+                            slotState.motionDetected -> "حركة!"
+                            else -> null
+                        }
                         Surface(
                             shape = RoundedCornerShape(6.dp),
-                            color = if (slotState.motionDetected) MaterialTheme.colorScheme.error else Color(0xCC060B14),
+                            color = when {
+                                slotState.personDetected || slotState.motionDetected -> MaterialTheme.colorScheme.error
+                                slotState.objectDetected -> MaterialTheme.colorScheme.tertiary
+                                else -> Color(0xCC060B14)
+                            },
                         ) {
-                            if (slotState.motionDetected) {
+                            if (badgeText != null) {
                                 Text(
-                                    text = "حركة!",
+                                    text = badgeText,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
+                                    color = if (slotState.objectDetected && !slotState.personDetected) {
+                                        MaterialTheme.colorScheme.onTertiary
+                                    } else {
+                                        Color.White
+                                    },
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
                             } else {

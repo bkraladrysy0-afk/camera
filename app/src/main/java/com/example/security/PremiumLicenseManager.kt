@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 data class ActivationDiagnostic(
     val hasCapturedSms: Boolean = false,
@@ -26,7 +28,7 @@ data class ActivationDiagnostic(
     val extractedCodePreview: String = "",
     val computedHashPrefix: String = "",
     val hashMatched: Boolean? = null,
-    val resultSummary: String = "بانتظار رسالة تفعيل أو إدخال يدوي",
+    val resultSummary: String = "بانتظار رسالة SMS موثقة من رقم المطور الرسمي",
     val timestampMs: Long = 0L,
 )
 
@@ -38,6 +40,7 @@ data class LicenseState(
     val justActivated: Boolean = false,
     val lastStatusMessage: String? = null,
     val isWaitingForSms: Boolean = false,
+    val tamperDetected: Boolean = false,
     val diagnostic: ActivationDiagnostic = ActivationDiagnostic(),
 )
 
@@ -46,6 +49,18 @@ sealed interface PhoneRegistrationResult {
     data class Error(val message: String) : PhoneRegistrationResult
 }
 
+/**
+ * Strict Developer-SMS-Only Premium License Manager.
+ *
+ * Security Safeguards:
+ * 1. Zero open/manual code bypass pathway — activation occurs EXCLUSIVELY through
+ *    an incoming SMS verified as originating from the official developer phone number.
+ * 2. Requires cryptographic verification: code SHA-256 matched against GeneratedHashes.ALLOWED_SHA256
+ *    (plus optional HMAC-SHA256 SMS signature verification when provided in format `BKR-XXXX-XXXX|<SIG>`).
+ * 3. Startup & resume tamper verification: checks HMAC-SHA256 integrity seal binding
+ *    (isPremium, deviceId, codeHash, activatedAtMs, developerSender) and immediately wipes
+ *    the license and reverts to Free mode if ANY field is missing or altered.
+ */
 class PremiumLicenseManager(private val context: Context) {
 
     private val prefs: SharedPreferences by lazy { createEncryptedPrefs() }
@@ -91,23 +106,60 @@ class PremiumLicenseManager(private val context: Context) {
 
     /**
      * Reloads persisted license, phone registration, and diagnostic state immediately.
-     * Safe to invoke from ON_RESUME or after SMS receiver completes.
+     * Performs strict HMAC-SHA256 integrity verification; if tampered with, immediately
+     * reverts to Free mode and wipes invalid license fields.
      */
     fun refreshState() {
         val storedFlag = prefs.getBoolean(KEY_IS_PREMIUM, false)
         val storedDeviceHash = prefs.getString(KEY_BOUND_DEVICE_HASH, null)
+        val storedCodeHash = prefs.getString(KEY_ACTIVATED_CODE_HASH, null)
+        val storedSender = prefs.getString(KEY_ACTIVATED_SENDER, null)
+        val storedActivatedAt = prefs.getLong(KEY_ACTIVATED_AT_MS, 0L)
         val storedSignature = prefs.getString(KEY_ACTIVATION_SIGNATURE, null)
+
         val expectedDeviceHash = sha256Hex("DEVICE-BIND:$deviceAndroidId")
-        val usedHash = prefs.getString(KEY_ACTIVATED_CODE_HASH, null)
+        val senderValid = storedSender == AppConstants.DEVELOPER_PHONE_LOCAL
+        val codeHashValid = storedCodeHash != null && storedCodeHash in GeneratedHashes.ALLOWED_SHA256
+        val signatureValid = if (storedCodeHash != null && storedSender != null && storedActivatedAt > 0L && storedSignature != null) {
+            constantTimeEquals(
+                storedSignature,
+                computeIntegrityHmac(storedCodeHash, storedActivatedAt, storedSender),
+            )
+        } else {
+            false
+        }
+
         val validBinding = storedFlag &&
             storedDeviceHash == expectedDeviceHash &&
-            usedHash != null &&
-            storedSignature == computeDeviceSignature(usedHash)
+            senderValid &&
+            codeHashValid &&
+            signatureValid
+
+        var tamperFound = false
+        if (storedFlag && !validBinding) {
+            // Tamper detected: immediately revoke Premium and revert to Free mode
+            Log.w(TAG, "License integrity verification failed — reverting to Free mode.")
+            tamperFound = true
+            wipeTamperedLicenseKeys()
+            recordDiagnosticInternal(
+                ActivationDiagnostic(
+                    hasCapturedSms = prefs.getBoolean(KEY_DIAG_CAPTURED_SMS, false),
+                    lastSource = "فحص النزاهة عند التشغيل",
+                    lastRawSender = storedSender.orEmpty(),
+                    lastNormalizedSender = storedSender.orEmpty(),
+                    senderMatched = senderValid,
+                    extractedCodePreview = "",
+                    computedHashPrefix = storedCodeHash?.take(12).orEmpty(),
+                    hashMatched = codeHashValid,
+                    resultSummary = "تم اكتشاف تعديل غير مصرح به في بيانات التفعيل — تمت العودة للوضع المجاني فوراً.",
+                    timestampMs = System.currentTimeMillis(),
+                ),
+            )
+        }
 
         val savedPhone = prefs.getString(KEY_USER_PHONE, "").orEmpty()
         val phoneRegistered = prefs.getBoolean(KEY_PHONE_REGISTERED, false) && savedPhone.isNotBlank()
         val waiting = !validBinding && prefs.getBoolean(KEY_WAITING_SMS, false)
-
         val diagnostic = readDiagnostic()
 
         _licenseState.value = _licenseState.value.copy(
@@ -116,8 +168,20 @@ class PremiumLicenseManager(private val context: Context) {
             userPhone = savedPhone,
             deviceId = shortDeviceCode(),
             isWaitingForSms = waiting,
+            tamperDetected = tamperFound,
             diagnostic = diagnostic,
         )
+    }
+
+    private fun wipeTamperedLicenseKeys() {
+        prefs.edit()
+            .putBoolean(KEY_IS_PREMIUM, false)
+            .remove(KEY_BOUND_DEVICE_HASH)
+            .remove(KEY_ACTIVATED_CODE_HASH)
+            .remove(KEY_ACTIVATED_SENDER)
+            .remove(KEY_ACTIVATION_SIGNATURE)
+            .remove(KEY_ACTIVATED_AT_MS)
+            .apply()
     }
 
     /**
@@ -174,7 +238,7 @@ class PremiumLicenseManager(private val context: Context) {
     }
 
     /**
-     * Optional phone update from the Premium screen without locking the app.
+     * Updates the saved user phone number from the Premium screen without affecting license state.
      */
     fun saveUserPhone(phone: String) {
         val ascii = normalizeDigitsToEnglish(phone).filter { it.isDigit() || it == '+' }.take(16)
@@ -208,6 +272,7 @@ class PremiumLicenseManager(private val context: Context) {
         saveDiagnostic(empty)
         _licenseState.value = _licenseState.value.copy(
             diagnostic = empty,
+            tamperDetected = false,
             lastStatusMessage = null,
         )
     }
@@ -231,12 +296,14 @@ class PremiumLicenseManager(private val context: Context) {
      * Matches 717183824, 967717183824, +967717183824, 00967717183824, 0717183824, or spaced variants.
      */
     fun isOfficialDeveloperSender(rawSender: String?): Boolean {
-        return normalizeSenderLast9(rawSender) == AppConstants.DEVELOPER_PHONE_LOCAL
+        return constantTimeEquals(normalizeSenderLast9(rawSender), AppConstants.DEVELOPER_PHONE_LOCAL)
     }
 
     /**
-     * Verifies and consumes an activation code strictly arriving from the developer's SMS number.
-     * Logs detailed diagnostic info even on ignored/rejected messages to simplify troubleshooting.
+     * EXCLUSIVE activation entry point:
+     * Verifies and consumes an activation code STRICTLY arriving from the official developer SMS number.
+     * Supports signed format `BKR-XXXX-XXXX|<HMAC_HEX>` as well as `BKR-XXXX-XXXX` matched against
+     * `GeneratedHashes.ALLOWED_SHA256`. No manual/open bypass exists.
      */
     fun tryActivateFromSms(sender: String?, messageBody: String?): ActivationResult {
         val rawSenderSafe = sender.orEmpty().trim()
@@ -248,19 +315,18 @@ class PremiumLicenseManager(private val context: Context) {
 
         if (!senderMatches) {
             // Only record sender rejection if the SMS actually looked like a BKR activation message
-            // so normal personal SMS messages don't overwrite useful diagnostic data.
             if (extractedCandidates.isNotEmpty() || rawSenderSafe.contains("717")) {
                 recordDiagnostic(
                     ActivationDiagnostic(
                         hasCapturedSms = true,
-                        lastSource = "رسالة SMS",
+                        lastSource = "رسالة SMS (مرفوضة)",
                         lastRawSender = rawSenderSafe,
                         lastNormalizedSender = normalizedSender,
                         senderMatched = false,
                         extractedCodePreview = firstCodePreview,
                         computedHashPrefix = firstCodePreview.takeIf { it.isNotBlank() }?.let { sha256Hex(it).take(12) }.orEmpty(),
                         hashMatched = null,
-                        resultSummary = "تم التقاط الرسالة لكن رقم المرسل ($normalizedSender) لا يطابق رقم المطور (${AppConstants.DEVELOPER_PHONE_LOCAL})",
+                        resultSummary = "تم رفض الرسالة: رقم المرسل ($normalizedSender) لا يطابق رقم المطور الرسمي (${AppConstants.DEVELOPER_PHONE_LOCAL})",
                         timestampMs = System.currentTimeMillis(),
                     ),
                 )
@@ -272,7 +338,7 @@ class PremiumLicenseManager(private val context: Context) {
             recordDiagnostic(
                 ActivationDiagnostic(
                     hasCapturedSms = true,
-                    lastSource = "رسالة SMS",
+                    lastSource = "رسالة SMS موثقة",
                     lastRawSender = rawSenderSafe,
                     lastNormalizedSender = normalizedSender,
                     senderMatched = true,
@@ -286,54 +352,32 @@ class PremiumLicenseManager(private val context: Context) {
             return ActivationResult.NoValidCode
         }
 
+        val signedMatch = SIGNED_CODE_REGEX.find(bodyText.uppercase(Locale.US))
+        val explicitSig = signedMatch?.groupValues?.getOrNull(2)?.lowercase(Locale.US)
+
         return verifyAndConsumeCandidates(
             candidates = extractedCandidates,
-            sourceLabel = "رسالة SMS",
-            hasCapturedSms = true,
+            explicitHmacSig = explicitSig,
             rawSender = rawSenderSafe,
             normalizedSender = normalizedSender,
-            senderMatched = true,
-        )
-    }
-
-    /**
-     * Manual fallback activation using the exact same extraction, SHA-256 verification,
-     * and single-use anti-reuse guard as automatic SMS activation.
-     */
-    fun tryActivateManually(rawCodeInput: String): ActivationResult {
-        val normalizedText = normalizeDigitsToEnglish(rawCodeInput).trim().uppercase(Locale.US)
-        val candidates = extractBkrCodes(normalizedText).ifEmpty {
-            val cleaned = normalizedText.replace(" ", "")
-            if (cleaned.isNotBlank()) listOf(cleaned) else emptyList()
-        }
-
-        return verifyAndConsumeCandidates(
-            candidates = candidates,
-            sourceLabel = "إدخال يدوي",
-            hasCapturedSms = _licenseState.value.diagnostic.hasCapturedSms,
-            rawSender = _licenseState.value.diagnostic.lastRawSender,
-            normalizedSender = _licenseState.value.diagnostic.lastNormalizedSender,
-            senderMatched = _licenseState.value.diagnostic.senderMatched,
         )
     }
 
     private fun verifyAndConsumeCandidates(
         candidates: List<String>,
-        sourceLabel: String,
-        hasCapturedSms: Boolean,
+        explicitHmacSig: String?,
         rawSender: String,
         normalizedSender: String,
-        senderMatched: Boolean?,
     ): ActivationResult {
         val now = System.currentTimeMillis()
         if (_licenseState.value.isPremium) {
             recordDiagnostic(
                 ActivationDiagnostic(
-                    hasCapturedSms = hasCapturedSms,
-                    lastSource = sourceLabel,
+                    hasCapturedSms = true,
+                    lastSource = "رسالة SMS موثقة",
                     lastRawSender = rawSender,
                     lastNormalizedSender = normalizedSender,
-                    senderMatched = senderMatched,
+                    senderMatched = true,
                     extractedCodePreview = candidates.firstOrNull().orEmpty(),
                     computedHashPrefix = "",
                     hashMatched = true,
@@ -345,14 +389,14 @@ class PremiumLicenseManager(private val context: Context) {
         }
 
         if (candidates.isEmpty()) {
-            val msg = "لم يتم العثور على رمز بصيغة BKR-XXXX-XXXX داخل النص"
+            val msg = "لم يتم العثور على رمز بصيغة BKR-XXXX-XXXX داخل رسالة المطور"
             recordDiagnostic(
                 ActivationDiagnostic(
-                    hasCapturedSms = hasCapturedSms,
-                    lastSource = sourceLabel,
+                    hasCapturedSms = true,
+                    lastSource = "رسالة SMS موثقة",
                     lastRawSender = rawSender,
                     lastNormalizedSender = normalizedSender,
-                    senderMatched = senderMatched,
+                    senderMatched = true,
                     extractedCodePreview = "",
                     computedHashPrefix = "",
                     hashMatched = false,
@@ -375,15 +419,38 @@ class PremiumLicenseManager(private val context: Context) {
             lastHashPrefix = hash.take(12)
 
             if (hash in GeneratedHashes.ALLOWED_SHA256) {
+                // If an explicit HMAC signature tag (`BKR-XXXX-XXXX|<SIG>`) is attached, verify it strictly
+                if (explicitHmacSig != null) {
+                    val expectedSig = computeSmsSignature(canonicalCode, shortDeviceCode()).take(explicitHmacSig.length)
+                    if (!constantTimeEquals(explicitHmacSig, expectedSig)) {
+                        val sigFail = "تم رفض التفعيل: التوقيع الرقمي المرفق مع الرمز غير صالح"
+                        recordDiagnostic(
+                            ActivationDiagnostic(
+                                hasCapturedSms = true,
+                                lastSource = "رسالة SMS موثقة",
+                                lastRawSender = rawSender,
+                                lastNormalizedSender = normalizedSender,
+                                senderMatched = true,
+                                extractedCodePreview = canonicalCode,
+                                computedHashPrefix = lastHashPrefix,
+                                hashMatched = false,
+                                resultSummary = sigFail,
+                                timestampMs = now,
+                            ),
+                        )
+                        return ActivationResult.InvalidSignature
+                    }
+                }
+
                 if (hash in consumedSet) {
                     val msg = "تم استخدام هذا الرمز مسبقاً على هذا الجهاز ولا يمكن إعادة استخدامه"
                     recordDiagnostic(
                         ActivationDiagnostic(
-                            hasCapturedSms = hasCapturedSms,
-                            lastSource = sourceLabel,
+                            hasCapturedSms = true,
+                            lastSource = "رسالة SMS موثقة",
                             lastRawSender = rawSender,
                             lastNormalizedSender = normalizedSender,
-                            senderMatched = senderMatched,
+                            senderMatched = true,
                             extractedCodePreview = canonicalCode,
                             computedHashPrefix = lastHashPrefix,
                             hashMatched = true,
@@ -397,25 +464,26 @@ class PremiumLicenseManager(private val context: Context) {
 
                 val newConsumed = consumedSet.toMutableSet().apply { add(hash) }
                 val deviceHash = sha256Hex("DEVICE-BIND:$deviceAndroidId")
-                val signature = computeDeviceSignature(hash)
+                val integritySeal = computeIntegrityHmac(hash, now, AppConstants.DEVELOPER_PHONE_LOCAL)
 
                 prefs.edit()
                     .putBoolean(KEY_IS_PREMIUM, true)
                     .putString(KEY_BOUND_DEVICE_HASH, deviceHash)
                     .putString(KEY_ACTIVATED_CODE_HASH, hash)
-                    .putString(KEY_ACTIVATION_SIGNATURE, signature)
+                    .putString(KEY_ACTIVATED_SENDER, AppConstants.DEVELOPER_PHONE_LOCAL)
+                    .putString(KEY_ACTIVATION_SIGNATURE, integritySeal)
                     .putStringSet(KEY_CONSUMED_CODE_HASHES, newConsumed)
                     .putBoolean(KEY_WAITING_SMS, false)
                     .putLong(KEY_ACTIVATED_AT_MS, now)
                     .apply()
 
-                val successMsg = "تطابق الهاش بنجاح وتم تفعيل نسخة بريميوم فوراً!"
+                val successMsg = "تم التحقق من رقم المطور والبصمة الرقمية وتفعيل نسخة بريميوم بنجاح!"
                 val diag = ActivationDiagnostic(
-                    hasCapturedSms = hasCapturedSms,
-                    lastSource = sourceLabel,
+                    hasCapturedSms = true,
+                    lastSource = "رسالة SMS موثقة",
                     lastRawSender = rawSender,
                     lastNormalizedSender = normalizedSender,
-                    senderMatched = senderMatched,
+                    senderMatched = true,
                     extractedCodePreview = canonicalCode,
                     computedHashPrefix = lastHashPrefix,
                     hashMatched = true,
@@ -428,6 +496,7 @@ class PremiumLicenseManager(private val context: Context) {
                     isPremium = true,
                     justActivated = true,
                     isWaitingForSms = false,
+                    tamperDetected = false,
                     lastStatusMessage = successMsg,
                     diagnostic = diag,
                 )
@@ -438,11 +507,11 @@ class PremiumLicenseManager(private val context: Context) {
         val failMsg = "الرمز المستخرج ($lastCandidate) لم يتطابق مع قائمة الهاشات المعتمدة"
         recordDiagnostic(
             ActivationDiagnostic(
-                hasCapturedSms = hasCapturedSms,
-                lastSource = sourceLabel,
+                hasCapturedSms = true,
+                lastSource = "رسالة SMS موثقة",
                 lastRawSender = rawSender,
                 lastNormalizedSender = normalizedSender,
-                senderMatched = senderMatched,
+                senderMatched = true,
                 extractedCodePreview = lastCandidate,
                 computedHashPrefix = lastHashPrefix,
                 hashMatched = false,
@@ -465,8 +534,39 @@ class PremiumLicenseManager(private val context: Context) {
             .toList()
     }
 
-    private fun computeDeviceSignature(codeHash: String): String {
-        return sha256Hex("LM-SIG-v2|$deviceAndroidId|$codeHash|${AppConstants.DEVELOPER_PHONE_LOCAL}")
+    /**
+     * Computes HMAC-SHA256 integrity seal binding the license strictly to this device,
+     * developer sender number, activation timestamp, and verified code hash.
+     */
+    private fun computeIntegrityHmac(codeHash: String, activatedAtMs: Long, sender: String): String {
+        val keyMaterial = sha256Hex("${AppConstants.LICENSE_INTEGRITY_VERSION}|$deviceAndroidId|${context.packageName}|${AppConstants.DEVELOPER_PHONE_LOCAL}")
+        val payload = "${AppConstants.LICENSE_INTEGRITY_VERSION}|$deviceAndroidId|$codeHash|$activatedAtMs|$sender"
+        return hmacSha256Hex(keyMaterial, payload)
+    }
+
+    /**
+     * Computes expected HMAC-SHA256 signature for optional signed SMS format `BKR-XXXX-XXXX|<SIG>`.
+     * For production hardening, configure a private signing secret in CI/BuildConfig instead of deriving locally.
+     */
+    private fun computeSmsSignature(code: String, shortDeviceId: String): String {
+        val keyMaterial = sha256Hex("SMS-SIG|${AppConstants.DEVELOPER_PHONE_LOCAL}|${context.packageName}")
+        return hmacSha256Hex(keyMaterial, "$code|$shortDeviceId")
+    }
+
+    private fun hmacSha256Hex(keyMaterial: String, message: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        val keySpec = SecretKeySpec(keyMaterial.toByteArray(Charsets.UTF_8), "HmacSHA256")
+        mac.init(keySpec)
+        val digest = mac.doFinal(message.toByteArray(Charsets.UTF_8))
+        return buildString(digest.size * 2) {
+            for (b in digest) {
+                append(String.format(Locale.US, "%02x", b))
+            }
+        }
+    }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean {
+        return MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
     }
 
     /**
@@ -484,6 +584,10 @@ class PremiumLicenseManager(private val context: Context) {
     private fun recordDiagnostic(diag: ActivationDiagnostic) {
         saveDiagnostic(diag)
         _licenseState.value = _licenseState.value.copy(diagnostic = diag)
+    }
+
+    private fun recordDiagnosticInternal(diag: ActivationDiagnostic) {
+        saveDiagnostic(diag)
     }
 
     private fun saveDiagnostic(diag: ActivationDiagnostic) {
@@ -513,7 +617,7 @@ class PremiumLicenseManager(private val context: Context) {
             extractedCodePreview = prefs.getString(KEY_DIAG_CODE, "").orEmpty(),
             computedHashPrefix = prefs.getString(KEY_DIAG_HASH_PREFIX, "").orEmpty(),
             hashMatched = when (hashInt) { 1 -> true; 0 -> false; else -> null },
-            resultSummary = prefs.getString(KEY_DIAG_SUMMARY, "بانتظار رسالة تفعيل أو إدخال يدوي").orEmpty(),
+            resultSummary = prefs.getString(KEY_DIAG_SUMMARY, "بانتظار رسالة SMS موثقة من رقم المطور الرسمي").orEmpty(),
             timestampMs = prefs.getLong(KEY_DIAG_TS, 0L),
         )
     }
@@ -550,6 +654,7 @@ class PremiumLicenseManager(private val context: Context) {
         data object IgnoredSender : ActivationResult
         data object AlreadyPremium : ActivationResult
         data object AlreadyUsed : ActivationResult
+        data object InvalidSignature : ActivationResult
         data object NoValidCode : ActivationResult
     }
 
@@ -561,6 +666,7 @@ class PremiumLicenseManager(private val context: Context) {
         private const val KEY_PHONE_REGISTERED = "phone_registered"
         private const val KEY_BOUND_DEVICE_HASH = "bound_device_hash"
         private const val KEY_ACTIVATED_CODE_HASH = "activated_code_hash"
+        private const val KEY_ACTIVATED_SENDER = "activated_sender"
         private const val KEY_ACTIVATION_SIGNATURE = "activation_signature"
         private const val KEY_CONSUMED_CODE_HASHES = "consumed_code_hashes"
         private const val KEY_USER_PHONE = "user_phone"
@@ -579,5 +685,6 @@ class PremiumLicenseManager(private val context: Context) {
         private const val KEY_DIAG_TS = "diag_ts"
 
         private val BKR_CODE_REGEX = Regex("""\bBKR-[A-Z0-9]{4}-[A-Z0-9]{4}\b""")
+        private val SIGNED_CODE_REGEX = Regex("""\b(BKR-[A-Z0-9]{4}-[A-Z0-9]{4})\|([A-F0-9]{8,64})\b""")
     }
 }
