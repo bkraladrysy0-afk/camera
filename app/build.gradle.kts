@@ -1,10 +1,10 @@
 import java.io.File
 import org.gradle.api.JavaVersion
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
-    // أبقِ إضافاتك الحالية هنا (مثل compose / ksp / google-services) بنفس الأسماء الموجودة في ملفك
+    // أبقِ إضافاتك الحالية هنا (مثل compose / ksp / google-services) بنفس الأسماء الموجودة في مشروعك
 }
 
 android {
@@ -79,15 +79,17 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
 dependencies {
-    // انسخ هنا كتلة dependencies الكاملة من ملفك الأصلي دون حذف أي مكتبة
+    // الصق هنا كتلة dependencies الكاملة من ملفك الأصلي دون حذف أي مكتبة
 }
