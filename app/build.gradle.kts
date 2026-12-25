@@ -5,7 +5,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
-    // أبقِ إضافاتك الأخرى هنا إن وجدت
+    // أبقِ هنا أي إضافات إضافية كانت في ملفك الأصلي (مثل google-services أو ksp)
 }
 
 android {
@@ -82,5 +82,17 @@ kotlin {
 }
 
 dependencies {
-    // الصق هنا كتلة dependencies الكاملة من ملفك الأصلي دون حذف أي مكتبة
+    val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
+    implementation(composeBom)
+    androidTestImplementation(composeBom)
+
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.material3:material3")
+
+    // أبقِ هنا مكتبات مشروعك القديمة (CameraX / Media3 / ML Kit / Coroutines) كما هي
 }
