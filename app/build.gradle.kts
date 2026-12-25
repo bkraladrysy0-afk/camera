@@ -4,7 +4,8 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
-    // أبقِ إضافاتك الحالية هنا (مثل compose / ksp / google-services) بنفس الأسماء الموجودة في مشروعك
+    id("org.jetbrains.kotlin.plugin.compose")
+    // أبقِ إضافاتك الأخرى هنا إن وجدت
 }
 
 android {
@@ -63,16 +64,6 @@ android {
             )
         }
     }
-
-    // فعّل هذا القسم فقط إذا أردت APK أصغر في GitHub Actions على أجهزة 64-bit
-    // splits {
-    //     abi {
-    //         isEnable = true
-    //         reset()
-    //         include("arm64-v8a")
-    //         isUniversalApk = false
-    //     }
-    // }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
